@@ -538,6 +538,14 @@ impl RemoteStateActor {
                 return;
             }
         };
+        if remote_candidates.is_empty() {
+            // Wait until the server advertises at least one ADD_ADDRESS candidate before
+            // sending REACH_OUT. Initiating a round with no remote candidates sends zero
+            // outbound probes from the client while prompting the server to probe the
+            // client's reflexive port first, which poisons 5-tuple state on strict CGNATs.
+            trace!("not holepunching: no remote candidates yet");
+            return;
+        }
         let local_candidates = self.state.local_candidates();
         let new_candidates = self
             .state
