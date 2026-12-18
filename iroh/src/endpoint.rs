@@ -1532,6 +1532,60 @@ impl Endpoint {
             .collect()
     }
 
+    /// Sends a raw UDP datagram from this endpoint's default IPv4 UDP socket.
+    ///
+    /// Used by application-level symmetric NAT holepunching to open Cone NAT pinholes
+    /// from the endpoint's bound port.
+    #[cfg(not(wasm_browser))]
+    pub async fn send_raw_udp_v4(&self, dst: SocketAddr, payload: &[u8]) -> std::io::Result<()> {
+        self.inner.send_raw_udp_v4(dst, payload).await
+    }
+
+    /// Registers a short-lived authenticated UDP probe echo handler on this endpoint's
+    /// IP transports.
+    ///
+    /// Returns a oneshot receiver that resolves with the first peer `SocketAddr` whose
+    /// probe matches `nonce`.
+    #[cfg(not(wasm_browser))]
+    pub fn register_udp_probe_echo(
+        &self,
+        nonce: [u8; 16],
+        ttl: std::time::Duration,
+    ) -> tokio::sync::oneshot::Receiver<SocketAddr> {
+        self.inner.register_udp_probe_echo(nonce, ttl)
+    }
+
+    /// Removes a previously registered UDP probe echo handler early.
+    #[cfg(not(wasm_browser))]
+    pub fn unregister_udp_probe_echo(&self, nonce: &[u8; 16]) {
+        self.inner.unregister_udp_probe_echo(nonce);
+    }
+
+    /// Attaches a pre-punched OS UDP socket for direct IP traffic to/from `remote`.
+    ///
+    /// Does not disturb the endpoint's primary UDP socket or any other remote peers.
+    #[cfg(not(wasm_browser))]
+    pub fn attach_punched_udp_socket(
+        &self,
+        remote: SocketAddr,
+        socket: std::net::UdpSocket,
+    ) -> std::io::Result<()> {
+        self.inner.attach_punched_udp_socket(remote, socket)
+    }
+
+    /// Detaches and drops a previously attached punched UDP socket for `remote`.
+    #[cfg(not(wasm_browser))]
+    pub fn detach_punched_udp_socket(&self, remote: SocketAddr) {
+        self.inner.detach_punched_udp_socket(remote);
+    }
+
+    /// Explicitly opens a direct IP QUIC multipath path to `remote_addr` on active
+    /// client connections to `remote_id`.
+    #[cfg(not(wasm_browser))]
+    pub fn open_direct_path(&self, remote_id: EndpointId, remote_addr: SocketAddr) {
+        self.inner.open_direct_path(remote_id, remote_addr);
+    }
+
     // # Methods for less common getters.
     //
     // Partially they return things passed into the builder.

@@ -32,7 +32,7 @@ mod relay;
 use custom::{CustomEndpoint, CustomSender, CustomTransport};
 
 #[cfg(not(wasm_browser))]
-pub(crate) use self::ip::Config as IpConfig;
+pub(crate) use self::ip::{Config as IpConfig, PunchedUdpState};
 #[cfg(not(wasm_browser))]
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
 pub(crate) use self::relay::{
@@ -317,8 +317,18 @@ impl Transports {
         let counter = self.poll_recv_counter;
         if counter.is_multiple_of(2) {
             #[cfg(not(wasm_browser))]
-            for transport in self.ip.iter_mut() {
-                poll_transport!(transport);
+            {
+                for transport in self.ip.iter_mut() {
+                    poll_transport!(transport);
+                }
+                if let Poll::Ready(Ok(n)) =
+                    self.ip
+                        .poll_recv_punched(cx, bufs, metas, &mut self.recv_infos)
+                    && n > 0
+                {
+                    self.consecutive_total_recv_failures = 0;
+                    return Poll::Ready(Ok(n));
+                }
             }
             for transport in self.relay.iter_mut() {
                 poll_transport!(transport);
@@ -334,8 +344,18 @@ impl Transports {
                 poll_transport!(transport);
             }
             #[cfg(not(wasm_browser))]
-            for transport in self.ip.iter_mut() {
-                poll_transport!(transport);
+            {
+                if let Poll::Ready(Ok(n)) =
+                    self.ip
+                        .poll_recv_punched(cx, bufs, metas, &mut self.recv_infos)
+                    && n > 0
+                {
+                    self.consecutive_total_recv_failures = 0;
+                    return Poll::Ready(Ok(n));
+                }
+                for transport in self.ip.iter_mut() {
+                    poll_transport!(transport);
+                }
             }
         }
 
@@ -416,6 +436,16 @@ impl Transports {
     #[cfg(not(wasm_browser))]
     pub(crate) fn ip_bind_addrs(&self) -> Vec<SocketAddr> {
         self.ip.iter().map(|t| t.bind_addr()).collect()
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn punched_udp(&self) -> Arc<PunchedUdpState> {
+        self.ip.punched_udp()
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn default_v4_socket(&self) -> Option<Arc<netwatch::UdpSocket>> {
+        self.ip.default_v4_socket()
     }
 
     fn custom_max_transmit_segments(&self) -> Option<NonZeroUsize> {
@@ -978,36 +1008,41 @@ impl TransportsSender {
             FourTuple::Ip {
                 remote: dst_addr,
                 local: src,
-            } => match dst_addr {
-                SocketAddr::V4(_) => {
-                    if let Some(sender) = self
-                        .ip
-                        .v4_iter_mut()
-                        .find(|s| s.is_valid_send_addr(*src, dst_addr))
-                    {
-                        return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
+            } => {
+                if let Some(res) = self.ip.poll_send_punched(cx, *dst_addr, transmit) {
+                    return res;
+                }
+                match dst_addr {
+                    SocketAddr::V4(_) => {
+                        if let Some(sender) = self
+                            .ip
+                            .v4_iter_mut()
+                            .find(|s| s.is_valid_send_addr(*src, dst_addr))
+                        {
+                            return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
+                        }
+                        if let Some(sender) = self.ip.v4_default_mut()
+                            && sender.is_valid_default_addr(*src, dst_addr)
+                        {
+                            return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
+                        }
                     }
-                    if let Some(sender) = self.ip.v4_default_mut()
-                        && sender.is_valid_default_addr(*src, dst_addr)
-                    {
-                        return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
+                    SocketAddr::V6(_) => {
+                        if let Some(sender) = self
+                            .ip
+                            .v6_iter_mut()
+                            .find(|s| s.is_valid_send_addr(*src, dst_addr))
+                        {
+                            return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
+                        }
+                        if let Some(sender) = self.ip.v6_default_mut()
+                            && sender.is_valid_default_addr(*src, dst_addr)
+                        {
+                            return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
+                        }
                     }
                 }
-                SocketAddr::V6(_) => {
-                    if let Some(sender) = self
-                        .ip
-                        .v6_iter_mut()
-                        .find(|s| s.is_valid_send_addr(*src, dst_addr))
-                    {
-                        return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
-                    }
-                    if let Some(sender) = self.ip.v6_default_mut()
-                        && sender.is_valid_default_addr(*src, dst_addr)
-                    {
-                        return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
-                    }
-                }
-            },
+            }
             FourTuple::Relay { url, endpoint_id } => {
                 let mut has_valid_sender = false;
                 for sender in self

@@ -365,6 +365,12 @@ pub(crate) struct Socket {
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
+    /// Shared punched-UDP and probe-echo state for symmetric NAT traversal.
+    #[cfg(not(wasm_browser))]
+    punched_udp: Arc<transports::PunchedUdpState>,
+    /// Default IPv4 UDP socket for sending raw NAT pinhole probes.
+    #[cfg(not(wasm_browser))]
+    default_v4_socket: Option<Arc<netwatch::UdpSocket>>,
     /// The DNS resolver to be used in this socket.
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
@@ -389,6 +395,59 @@ pub(crate) struct Socket {
 }
 
 impl Socket {
+    #[cfg(not(wasm_browser))]
+    pub(crate) async fn send_raw_udp_v4(&self, dst: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        let Some(sock) = self.default_v4_socket.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "no IPv4 UDP transport bound",
+            ));
+        };
+        sock.send_to(payload, dst).await.map(|_| ())
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn register_udp_probe_echo(
+        &self,
+        nonce: [u8; 16],
+        ttl: Duration,
+    ) -> oneshot::Receiver<SocketAddr> {
+        self.punched_udp.register_probe_echo(nonce, ttl)
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn unregister_udp_probe_echo(&self, nonce: &[u8; 16]) {
+        self.punched_udp.unregister_probe_echo(nonce);
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn attach_punched_udp_socket(
+        &self,
+        remote: SocketAddr,
+        socket: std::net::UdpSocket,
+    ) -> io::Result<()> {
+        self.punched_udp.attach_socket(remote, socket)
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn detach_punched_udp_socket(&self, remote: SocketAddr) {
+        self.punched_udp.detach_socket(remote);
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn open_direct_path(&self, remote_id: EndpointId, remote_addr: SocketAddr) {
+        if let Err(err) = self
+            .try_send_remote_state_msg(remote_id, RemoteStateMessage::OpenDirectPath(remote_addr))
+        {
+            debug!(
+                remote = %remote_id.fmt_short(),
+                %remote_addr,
+                ?err,
+                "failed to queue OpenDirectPath"
+            );
+        }
+    }
+
     /// Returns the relay endpoint we are connected to, that has the best latency.
     ///
     /// If `None`, then we are not connected to any relay endpoints.
@@ -1007,6 +1066,10 @@ impl EndpointInner {
             home_relay_watch,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
+            #[cfg(not(wasm_browser))]
+            punched_udp: transports.punched_udp(),
+            #[cfg(not(wasm_browser))]
+            default_v4_socket: transports.default_v4_socket(),
             tls_config: tls_config.clone(),
             proxy_url: proxy_url.clone(),
             hooks,

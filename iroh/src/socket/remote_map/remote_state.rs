@@ -378,6 +378,16 @@ impl RemoteStateActor {
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
             }
+            RemoteStateMessage::OpenDirectPath(addr) => {
+                let canonical = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+                let four_tuple =
+                    transports::FourTuple::from_remote(transports::Addr::Ip(canonical));
+                self.state.paths.insert_multiple(
+                    std::iter::once(transports::Addr::Ip(canonical)),
+                    Source::App,
+                );
+                self.open_path_on_all_conns(&four_tuple);
+            }
         }
     }
 
@@ -1228,6 +1238,8 @@ pub(crate) enum RemoteStateMessage {
     RemoteInfo(oneshot::Sender<RemoteInfo>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
+    /// Explicitly opens a direct IP multipath path to `SocketAddr` on all client connections.
+    OpenDirectPath(SocketAddr),
 }
 
 /// Information about a holepunch attempt.
