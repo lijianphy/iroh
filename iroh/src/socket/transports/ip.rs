@@ -89,7 +89,6 @@ struct PunchedSocketEntry {
     udp_state: noq_udp::UdpSocketState,
     remote: SocketAddr,
     token: u64,
-    inserted_at: Instant,
 }
 
 #[derive(Debug)]
@@ -111,6 +110,7 @@ pub(crate) struct PunchedUdpState {
     snapshot: RwLock<Arc<[Arc<PunchedSocketEntry>]>>,
     cleared_remotes: RwLock<HashSet<SocketAddr>>,
     socket_count: AtomicUsize,
+    snapshot_gen: AtomicU64,
     next_token: AtomicU64,
     recv_cursor: AtomicUsize,
     recv_waker: AtomicWaker,
@@ -126,6 +126,7 @@ impl PunchedUdpState {
             snapshot: RwLock::new(Arc::from([])),
             cleared_remotes: RwLock::new(HashSet::new()),
             socket_count: AtomicUsize::new(0),
+            snapshot_gen: AtomicU64::new(0),
             next_token: AtomicU64::new(0),
             recv_cursor: AtomicUsize::new(0),
             recv_waker: AtomicWaker::new(),
@@ -156,6 +157,7 @@ impl PunchedUdpState {
             .snapshot
             .write()
             .expect("punched snapshot lock poisoned") = Arc::from(entries);
+        self.snapshot_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn attach_socket(
@@ -170,31 +172,30 @@ impl PunchedUdpState {
         let _ = udp_state.set_send_buffer_size((&async_sock).into(), PUNCHED_SOCKET_BUF_BYTES);
         let _ = udp_state.set_recv_buffer_size((&async_sock).into(), PUNCHED_SOCKET_BUF_BYTES);
 
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;
-        let entry = Arc::new(PunchedSocketEntry {
-            socket: async_sock,
-            udp_state,
-            remote,
-            token,
-            inserted_at: Instant::now(),
-        });
-
-        {
+        let token = {
             let mut map = self.sockets.write().expect("punched sockets lock poisoned");
-            if !map.contains_key(&remote)
-                && map.len() >= MAX_PUNCHED_SOCKETS
-                && let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.inserted_at)
-                    .map(|(key, _)| *key)
-            {
-                warn!(evicted = %oldest_key, "punched UDP socket table full; evicting oldest entry");
-                map.remove(&oldest_key);
+            if !map.contains_key(&remote) && map.len() >= MAX_PUNCHED_SOCKETS {
+                warn!(
+                    %remote,
+                    limit = MAX_PUNCHED_SOCKETS,
+                    "punched UDP socket table full; rejecting new attachment"
+                );
+                return Err(io::Error::other(format!(
+                    "punched UDP socket table full (limit {MAX_PUNCHED_SOCKETS})"
+                )));
             }
+            let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;
+            let entry = Arc::new(PunchedSocketEntry {
+                socket: async_sock,
+                udp_state,
+                remote,
+                token,
+            });
             map.insert(remote, entry);
             self.rebuild_snapshot(&map);
             self.socket_count.store(map.len(), Ordering::SeqCst);
-        }
+            token
+        };
         {
             let mut cleared = self
                 .cleared_remotes
@@ -429,6 +430,7 @@ impl PunchedUdpState {
             }
         }
 
+        let gen_before = self.snapshot_gen.load(Ordering::SeqCst);
         let snapshot = self
             .snapshot
             .read()
@@ -442,15 +444,21 @@ impl PunchedUdpState {
             return Poll::Ready(Ok(0));
         }
 
+        let mut drained_budget = false;
         let start = self.recv_cursor.fetch_add(1, Ordering::Relaxed) % snapshot.len();
         for offset in 0..snapshot.len() {
             let entry = &snapshot[(start + offset) % snapshot.len()];
+            let mut hit_pending = false;
             for _ in 0..MAX_RECV_RETRIES_PER_POLL {
                 match entry.socket.poll_recv_ready(cx) {
-                    Poll::Pending => break,
+                    Poll::Pending => {
+                        hit_pending = true;
+                        break;
+                    }
                     Poll::Ready(Err(err)) if is_transient_udp_recv_error(&err) => continue,
                     Poll::Ready(Err(err)) => {
                         debug!(remote = %entry.remote, "punched UDP poll_recv_ready error: {err:#}");
+                        hit_pending = true;
                         break;
                     }
                     Poll::Ready(Ok(())) => {}
@@ -466,7 +474,8 @@ impl PunchedUdpState {
                     }
                     Err(err) => {
                         debug!(remote = %entry.remote, "punched UDP recv error: {err:#}");
-                        continue;
+                        hit_pending = true;
+                        break;
                     }
                     Ok(n) => {
                         let mut out = 0usize;
@@ -503,10 +512,18 @@ impl PunchedUdpState {
                     }
                 }
             }
+            if !hit_pending {
+                drained_budget = true;
+            }
         }
 
-        // Re-register waker before sleeping so any concurrent `attach_socket` wakes us.
+        // Re-register waker before sleeping and re-check snapshot_gen to prevent
+        // lost wakeups when another socket is attached concurrently. Also re-poll
+        // when the per-poll drain budget was exhausted on a still-readable socket.
         self.recv_waker.register(cx.waker());
+        if drained_budget || self.snapshot_gen.load(Ordering::SeqCst) != gen_before {
+            return Poll::Ready(Ok(0));
+        }
         Poll::Pending
     }
 }
@@ -1267,6 +1284,119 @@ mod tests {
         state.clear_sockets();
         assert!(state.take_cleared_remotes().contains(&peer_addr));
         assert!(state.take_cleared_remotes().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn punched_udp_state_drains_stray_burst_and_wakes_on_second_attach() -> io::Result<()> {
+        let metrics = Arc::new(SocketMetrics::default());
+        let state = Arc::new(PunchedUdpState::new(metrics));
+
+        // 1. Verify a stray packet burst exceeding MAX_RECV_RETRIES_PER_POLL does not stall
+        //    edge-triggered readiness before a legitimate peer packet.
+        let peer1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let peer1_addr = peer1.local_addr()?;
+        let stray = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let local1 = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let local1_addr = local1.local_addr()?;
+        let token1 = state.attach_socket(peer1_addr, local1)?;
+
+        for _ in 0..(MAX_RECV_RETRIES_PER_POLL + 4) {
+            stray.send_to(b"spoofed", local1_addr).await?;
+        }
+        peer1.send_to(b"after-burst", local1_addr).await?;
+
+        let mut raw_buf = vec![0u8; 64];
+        let mut metas = [noq_udp::RecvMeta::default()];
+        let mut recv_infos = [RecvInfo::default()];
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = std::future::poll_fn(|cx| {
+                    let mut slices = [io::IoSliceMut::new(&mut raw_buf)];
+                    state.poll_recv_punched(cx, &mut slices, &mut metas, &mut recv_infos)
+                })
+                .await?;
+                if n > 0 {
+                    break Ok::<_, io::Error>(raw_buf[..metas[0].len].to_vec());
+                }
+            }
+        })
+        .await
+        .expect("timed out draining stray burst")?;
+        assert_eq!(received, b"after-burst");
+
+        // 2. With socket 1 already attached and parked, attaching socket 2 concurrently must
+        //    wake the recv loop and deliver packets sent to socket 2.
+        let state_recv = state.clone();
+        let recv_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 64];
+            let mut metas = [noq_udp::RecvMeta::default()];
+            let mut infos = [RecvInfo::default()];
+            loop {
+                let n = std::future::poll_fn(|cx| {
+                    let mut slices = [io::IoSliceMut::new(&mut buf)];
+                    state_recv.poll_recv_punched(cx, &mut slices, &mut metas, &mut infos)
+                })
+                .await?;
+                if n > 0 {
+                    return Ok::<_, io::Error>((
+                        buf[..metas[0].len].to_vec(),
+                        infos[0].remote().clone(),
+                    ));
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+
+        let peer2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let peer2_addr = peer2.local_addr()?;
+        let local2 = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let local2_addr = local2.local_addr()?;
+        let token2 = state.attach_socket(peer2_addr, local2)?;
+        peer2.send_to(b"second-peer", local2_addr).await?;
+
+        let (data, remote) = tokio::time::timeout(Duration::from_secs(2), recv_task)
+            .await
+            .expect("second socket recv timed out")
+            .expect("recv task panicked")?;
+        assert_eq!(data, b"second-peer");
+        assert_eq!(remote, super::super::Addr::Ip(peer2_addr));
+
+        assert!(state.detach_socket(peer1_addr, token1));
+        assert!(state.detach_socket(peer2_addr, token2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn punched_udp_state_rejects_when_full_without_evicting_active() -> io::Result<()> {
+        let metrics = Arc::new(SocketMetrics::default());
+        let state = PunchedUdpState::new(metrics);
+        let mut attached = Vec::new();
+
+        for i in 0..MAX_PUNCHED_SOCKETS {
+            let remote = SocketAddr::from(([198, 51, 100, 1], 20000 + i as u16));
+            let sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            let tok = state.attach_socket(remote, sock)?;
+            attached.push((remote, tok));
+        }
+
+        // A distinct remote beyond MAX_PUNCHED_SOCKETS must be rejected without evicting existing ones.
+        let overflow_remote = SocketAddr::from(([198, 51, 100, 2], 30000));
+        let overflow_sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        assert!(state.attach_socket(overflow_remote, overflow_sock).is_err());
+        assert!(state.entry_for(overflow_remote).is_none());
+        assert!(state.entry_for(attached[0].0).is_some());
+
+        // Replacing an already-attached remote must still succeed when full.
+        let replacement_sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let replacement_tok = state.attach_socket(attached[0].0, replacement_sock)?;
+        assert_ne!(replacement_tok, attached[0].1);
+        attached[0].1 = replacement_tok;
+
+        for (remote, tok) in attached {
+            assert!(state.detach_socket(remote, tok));
+        }
+        assert!(!state.has_sockets());
         Ok(())
     }
 }
