@@ -45,6 +45,11 @@ mod path_state;
 mod path_watcher;
 mod remote_info;
 
+/// Brief grace window to wait for initial remote `ADD_ADDRESS` frames before sending
+/// `REACH_OUT` with zero remote candidates (avoids inbound-first 5-tuple CGNAT poisoning
+/// while preserving DEDN for peers that genuinely advertise zero candidates).
+const EMPTY_CANDIDATES_GRACE: Duration = Duration::from_millis(400);
+
 /// How often to attempt holepunching.
 ///
 /// If there have been no changes to the NAT address candidates, holepunching will not be
@@ -427,6 +432,7 @@ impl RemoteStateActor {
                 path_state: path_state_sender,
                 paths: Default::default(),
                 has_been_direct: false,
+                added_at: Instant::now(),
             })
             .into_mut();
 
@@ -530,13 +536,18 @@ impl RemoteStateActor {
             return;
         }
 
-        let Some(conn) = self
+        let Some((conn, added_at)) = self
             .connections
             .iter()
-            .filter_map(|(id, state)| state.handle.upgrade().map(|conn| (*id, conn)))
-            .filter(|(_, conn)| conn.side().is_client())
-            .min_by_key(|(id, _)| *id)
-            .map(|(_, conn)| conn)
+            .filter_map(|(id, state)| {
+                state
+                    .handle
+                    .upgrade()
+                    .map(|conn| (*id, conn, state.added_at))
+            })
+            .filter(|(_, conn, _)| conn.side().is_client())
+            .min_by_key(|(id, _, _)| *id)
+            .map(|(_, conn, added_at)| (conn, added_at))
         else {
             trace!("not holepunching: no client connection");
             return;
@@ -549,12 +560,20 @@ impl RemoteStateActor {
             }
         };
         if remote_candidates.is_empty() {
-            // Wait until the server advertises at least one ADD_ADDRESS candidate before
-            // sending REACH_OUT. Initiating a round with no remote candidates sends zero
-            // outbound probes from the client while prompting the server to probe the
-            // client's reflexive port first, which poisons 5-tuple state on strict CGNATs.
-            trace!("not holepunching: no remote candidates yet");
-            return;
+            // Briefly wait for the server's initial ADD_ADDRESS frames before sending
+            // REACH_OUT so the client emits outbound probes before the server probes our
+            // reflexive port (avoiding inbound-first 5-tuple poisoning on strict CGNATs),
+            // while still allowing DEDN after the grace period if a peer advertises zero addrs.
+            let grace_until = added_at + EMPTY_CANDIDATES_GRACE;
+            let now = Instant::now();
+            if now < grace_until {
+                trace!(
+                    defer_for = ?(grace_until - now),
+                    "deferring holepunching briefly: no remote candidates yet"
+                );
+                self.state.scheduled_holepunch = Some(grace_until);
+                return;
+            }
         }
         let local_candidates = self.state.local_candidates();
         let new_candidates = self
@@ -1299,6 +1318,8 @@ struct ConnectionState {
     ///
     /// Used for recording metrics.
     has_been_direct: bool,
+    /// When this connection was registered with the actor.
+    added_at: Instant,
 }
 
 impl ConnectionState {

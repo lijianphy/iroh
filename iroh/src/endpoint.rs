@@ -48,6 +48,10 @@ pub mod transports {
 }
 
 use self::hooks::EndpointHooksList;
+#[cfg(not(wasm_browser))]
+pub use super::socket::transports::{
+    UDP_PROBE_LEN, UDP_PROBE_MAGIC_ACK, UDP_PROBE_MAGIC_REQ, UdpProbeEchoHits,
+};
 pub use super::socket::{
     BindError, DirectAddr, DirectAddrType,
     remote_map::{
@@ -1544,15 +1548,18 @@ impl Endpoint {
     /// Registers a short-lived authenticated UDP probe echo handler on this endpoint's
     /// IP transports.
     ///
-    /// Returns a oneshot receiver that resolves with the first peer `SocketAddr` whose
-    /// probe matches `nonce`.
+    /// When `expected_src_ip` is `Some`, only probes arriving from that IPv4 address are
+    /// echoed. Returns a [`UdpProbeEchoHits`] handle mapping each echoed probe `tag` to
+    /// the peer's observed source `SocketAddr`.
     #[cfg(not(wasm_browser))]
     pub fn register_udp_probe_echo(
         &self,
         nonce: [u8; 16],
         ttl: std::time::Duration,
-    ) -> tokio::sync::oneshot::Receiver<SocketAddr> {
-        self.inner.register_udp_probe_echo(nonce, ttl)
+        expected_src_ip: Option<std::net::Ipv4Addr>,
+    ) -> UdpProbeEchoHits {
+        self.inner
+            .register_udp_probe_echo(nonce, ttl, expected_src_ip)
     }
 
     /// Removes a previously registered UDP probe echo handler early.
@@ -1563,27 +1570,36 @@ impl Endpoint {
 
     /// Attaches a pre-punched OS UDP socket for direct IP traffic to/from `remote`.
     ///
-    /// Does not disturb the endpoint's primary UDP socket or any other remote peers.
+    /// Must be called from within a Tokio runtime. Returns an opaque attachment token
+    /// that must be passed to [`Self::detach_punched_udp_socket`] so stale callers
+    /// cannot clobber a newer attachment for the same remote address.
     #[cfg(not(wasm_browser))]
     pub fn attach_punched_udp_socket(
         &self,
         remote: SocketAddr,
         socket: std::net::UdpSocket,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<u64> {
         self.inner.attach_punched_udp_socket(remote, socket)
     }
 
-    /// Detaches and drops a previously attached punched UDP socket for `remote`.
+    /// Detaches and drops a previously attached punched UDP socket for `remote` only if
+    /// the currently attached socket matches `token`.
     #[cfg(not(wasm_browser))]
-    pub fn detach_punched_udp_socket(&self, remote: SocketAddr) {
-        self.inner.detach_punched_udp_socket(remote);
+    pub fn detach_punched_udp_socket(&self, remote: SocketAddr, token: u64) -> bool {
+        self.inner.detach_punched_udp_socket(remote, token)
     }
 
     /// Explicitly opens a direct IP QUIC multipath path to `remote_addr` on active
     /// client connections to `remote_id`.
     #[cfg(not(wasm_browser))]
-    pub fn open_direct_path(&self, remote_id: EndpointId, remote_addr: SocketAddr) {
-        self.inner.open_direct_path(remote_id, remote_addr);
+    pub async fn open_direct_path(&self, remote_id: EndpointId, remote_addr: SocketAddr) -> bool {
+        self.inner.open_direct_path(remote_id, remote_addr).await
+    }
+
+    /// Returns the live external IPv4 mapping reported by the endpoint's UPnP/PCP/NAT-PMP
+    /// portmapper, if any.
+    pub fn portmap_external_addr(&self) -> Option<std::net::SocketAddrV4> {
+        self.inner.portmap_external_addr()
     }
 
     // # Methods for less common getters.

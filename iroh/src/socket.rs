@@ -371,6 +371,12 @@ pub(crate) struct Socket {
     /// Default IPv4 UDP socket for sending raw NAT pinhole probes.
     #[cfg(not(wasm_browser))]
     default_v4_socket: Option<Arc<netwatch::UdpSocket>>,
+    /// Serializes fallback async `send_to` calls on `default_v4_socket` to avoid
+    /// concurrent waker overwrite on `netwatch::UdpSocket::send_waker`.
+    #[cfg(not(wasm_browser))]
+    raw_udp_send_lock: AsyncMutex<()>,
+    /// Live external IPv4 mapping reported by the UPnP/PCP/NAT-PMP portmapper.
+    portmap_external_addr: tokio::sync::watch::Receiver<Option<std::net::SocketAddrV4>>,
     /// The DNS resolver to be used in this socket.
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
@@ -397,13 +403,34 @@ pub(crate) struct Socket {
 impl Socket {
     #[cfg(not(wasm_browser))]
     pub(crate) async fn send_raw_udp_v4(&self, dst: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        if self.is_closing() || self.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "endpoint is closed",
+            ));
+        }
         let Some(sock) = self.default_v4_socket.as_ref() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "no IPv4 UDP transport bound",
             ));
         };
-        sock.send_to(payload, dst).await.map(|_| ())
+        let dst = transports::PunchedUdpState::canonical(dst);
+        let tx = noq_udp::Transmit {
+            destination: dst,
+            ecn: None,
+            contents: payload,
+            segment_size: None,
+            src_ip: None,
+        };
+        match sock.try_send_noq(&tx) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let _guard = self.raw_udp_send_lock.lock().await;
+                sock.send_to(payload, dst).await.map(|_| ())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     #[cfg(not(wasm_browser))]
@@ -411,8 +438,10 @@ impl Socket {
         &self,
         nonce: [u8; 16],
         ttl: Duration,
-    ) -> oneshot::Receiver<SocketAddr> {
-        self.punched_udp.register_probe_echo(nonce, ttl)
+        expected_src_ip: Option<std::net::Ipv4Addr>,
+    ) -> transports::UdpProbeEchoHits {
+        self.punched_udp
+            .register_probe_echo(nonce, ttl, expected_src_ip)
     }
 
     #[cfg(not(wasm_browser))]
@@ -425,27 +454,37 @@ impl Socket {
         &self,
         remote: SocketAddr,
         socket: std::net::UdpSocket,
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
+        if self.is_closing() || self.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "endpoint is closed",
+            ));
+        }
         self.punched_udp.attach_socket(remote, socket)
     }
 
     #[cfg(not(wasm_browser))]
-    pub(crate) fn detach_punched_udp_socket(&self, remote: SocketAddr) {
-        self.punched_udp.detach_socket(remote);
+    pub(crate) fn detach_punched_udp_socket(&self, remote: SocketAddr, token: u64) -> bool {
+        self.punched_udp.detach_socket(remote, token)
     }
 
     #[cfg(not(wasm_browser))]
-    pub(crate) fn open_direct_path(&self, remote_id: EndpointId, remote_addr: SocketAddr) {
-        if let Err(err) = self
-            .try_send_remote_state_msg(remote_id, RemoteStateMessage::OpenDirectPath(remote_addr))
-        {
-            debug!(
-                remote = %remote_id.fmt_short(),
-                %remote_addr,
-                ?err,
-                "failed to queue OpenDirectPath"
-            );
-        }
+    pub(crate) async fn open_direct_path(
+        &self,
+        remote_id: EndpointId,
+        remote_addr: SocketAddr,
+    ) -> bool {
+        let Some(tx) = self.remote_actors.get(&remote_id) else {
+            return false;
+        };
+        tx.send(RemoteStateMessage::OpenDirectPath(remote_addr))
+            .await
+            .is_ok()
+    }
+
+    pub(crate) fn portmap_external_addr(&self) -> Option<std::net::SocketAddrV4> {
+        *self.portmap_external_addr.borrow()
     }
 
     /// Returns the relay endpoint we are connected to, that has the best latency.
@@ -1048,6 +1087,8 @@ impl EndpointInner {
 
         let home_relay_watch = transports.home_relay_watch();
 
+        let portmap_external_addr = port_mapper.watch_external_address();
+
         let sock = Arc::new(Socket {
             remote_actors: remote_map.senders(),
             shutdown: shutdown_state,
@@ -1070,6 +1111,9 @@ impl EndpointInner {
             punched_udp: transports.punched_udp(),
             #[cfg(not(wasm_browser))]
             default_v4_socket: transports.default_v4_socket(),
+            #[cfg(not(wasm_browser))]
+            raw_udp_send_lock: AsyncMutex::new(()),
+            portmap_external_addr,
             tls_config: tls_config.clone(),
             proxy_url: proxy_url.clone(),
             hooks,
@@ -1258,6 +1302,9 @@ impl EndpointInner {
         // otherwise, the runtime will never shutdown.
         self.runtime.shutdown().await;
 
+        #[cfg(not(wasm_browser))]
+        self.sock.punched_udp.clear_sockets();
+
         self.sock.shutdown.closed.store(true, Ordering::SeqCst);
 
         trace!("socket closed");
@@ -1293,6 +1340,9 @@ impl EndpointInner {
 
         // Aborts all tasks, not waiting for any to close gracefully.
         self.runtime.abort();
+
+        #[cfg(not(wasm_browser))]
+        self.sock.punched_udp.clear_sockets();
 
         self.actor_task.lock().expect("poisoned").take();
 
@@ -1770,6 +1820,8 @@ impl Actor {
         #[derive(Debug)]
         struct Hint {
             local_addrs: FxHashSet<IpAddr>,
+            #[cfg(not(wasm_browser))]
+            cleared_punched: std::collections::HashSet<SocketAddr>,
         }
 
         impl NetworkChangeHint for Hint {
@@ -1791,7 +1843,16 @@ impl Actor {
                         // change.
                         true
                     }
-                    MultipathMappedAddr::Ip(_) => {
+                    MultipathMappedAddr::Ip(remote_addr) => {
+                        #[cfg(not(wasm_browser))]
+                        if self
+                            .cleared_punched
+                            .contains(&transports::PunchedUdpState::canonical(remote_addr))
+                        {
+                            // A punched UDP socket for this remote was just cleared by `rebind()`,
+                            // so this path cannot recover on the primary socket.
+                            return false;
+                        }
                         // If we no longer have a valid interface to send from for a local
                         // IP then it can not be recovered.
                         match network_path.local_ip() {
@@ -1808,6 +1869,8 @@ impl Actor {
         }
 
         let hint = Hint {
+            #[cfg(not(wasm_browser))]
+            cleared_punched: self.sock.punched_udp.take_cleared_remotes(),
             #[cfg(not(wasm_browser))]
             local_addrs: {
                 let interfaces = self.local_interfaces_watcher.get();

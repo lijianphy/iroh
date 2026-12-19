@@ -1,12 +1,12 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
-    net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     num::NonZeroUsize,
     pin::Pin,
     sync::{
-        Arc, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -17,28 +17,87 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use n0_watcher::Watchable;
 use netwatch::{UdpSender, UdpSocket};
 use pin_project::pin_project;
-use tokio::sync::oneshot;
-use tracing::{debug, info, trace};
+use tokio::io::Interest;
+use tracing::{debug, info, trace, warn};
 
 use super::{RecvInfo, Transmit};
 use crate::metrics::{EndpointMetrics, SocketMetrics};
 
 const MAX_PUNCHED_SOCKETS: usize = 32;
 const MAX_PROBE_ECHO_REGISTRATIONS: usize = 32;
-const UDP_PROBE_MAGIC_REQ: [u8; 4] = [0x00, b'Q', b'P', b'B'];
-const UDP_PROBE_MAGIC_ACK: [u8; 4] = [0x00, b'Q', b'P', b'A'];
-const UDP_PROBE_LEN: usize = 22;
+const MAX_ECHOES_PER_NONCE: usize = 16;
+const MAX_RECV_RETRIES_PER_POLL: usize = 8;
+const PUNCHED_SOCKET_BUF_BYTES: usize = 2 * 1024 * 1024;
+
+/// 4-byte non-QUIC UDP probe request magic (`0x00` fixed bit = 0 per RFC 7983 / RFC 9000).
+pub const UDP_PROBE_MAGIC_REQ: [u8; 4] = [0x00, b'Q', b'P', b'B'];
+/// 4-byte non-QUIC UDP probe reply magic echoed by an `iroh` endpoint's IP transport.
+pub const UDP_PROBE_MAGIC_ACK: [u8; 4] = [0x00, b'Q', b'P', b'A'];
+/// Exact byte length of a probe request/reply datagram (`4 magic + 16 nonce + 2 tag`).
+pub const UDP_PROBE_LEN: usize = 22;
+
+#[cfg(windows)]
+fn is_windows_netreset(err: &io::Error) -> bool {
+    const WSAENETRESET: i32 = 10052;
+    err.raw_os_error() == Some(WSAENETRESET)
+}
+
+#[cfg(not(windows))]
+fn is_windows_netreset(_err: &io::Error) -> bool {
+    false
+}
+
+fn is_transient_udp_recv_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+    ) || noq_udp::is_msg_size_err(err)
+        || is_windows_netreset(err)
+}
+
+/// Thread-safe map of `(probe_tag -> observed_peer_addr)` recorded for an active
+/// UDP probe echo registration.
+#[derive(Debug, Clone, Default)]
+pub struct UdpProbeEchoHits {
+    hits: Arc<Mutex<HashMap<u16, SocketAddr>>>,
+}
+
+impl UdpProbeEchoHits {
+    /// Returns the observed source address for a specific probe `tag`, if seen.
+    pub fn lookup(&self, tag: u16) -> Option<SocketAddr> {
+        let guard = self.hits.lock().expect("probe echo hits lock poisoned");
+        guard.get(&tag).copied()
+    }
+
+    /// Returns any observed source address (useful when only a single hit is expected).
+    pub fn first(&self) -> Option<SocketAddr> {
+        let guard = self.hits.lock().expect("probe echo hits lock poisoned");
+        guard.values().next().copied()
+    }
+
+    fn record(&self, tag: u16, src: SocketAddr) {
+        let mut guard = self.hits.lock().expect("probe echo hits lock poisoned");
+        if guard.len() < MAX_ECHOES_PER_NONCE {
+            guard.entry(tag).or_insert(src);
+        }
+    }
+}
 
 #[derive(Debug)]
 struct PunchedSocketEntry {
-    socket: Arc<tokio::net::UdpSocket>,
+    socket: tokio::net::UdpSocket,
+    udp_state: noq_udp::UdpSocketState,
+    remote: SocketAddr,
+    token: u64,
     inserted_at: Instant,
 }
 
 #[derive(Debug)]
 struct ProbeEchoEntry {
     expires_at: Instant,
-    first_hit: Option<oneshot::Sender<SocketAddr>>,
+    expected_src_ip: Option<Ipv4Addr>,
+    remaining_echoes: usize,
+    hits: UdpProbeEchoHits,
 }
 
 /// Shared state for per-remote punched UDP sockets and short-lived authenticated
@@ -48,8 +107,12 @@ struct ProbeEchoEntry {
 /// zero lock overhead when no punched sockets or active probe echoes exist.
 #[derive(Debug)]
 pub(crate) struct PunchedUdpState {
-    sockets: RwLock<HashMap<SocketAddr, PunchedSocketEntry>>,
+    sockets: RwLock<HashMap<SocketAddr, Arc<PunchedSocketEntry>>>,
+    snapshot: RwLock<Arc<[Arc<PunchedSocketEntry>]>>,
+    cleared_remotes: RwLock<HashSet<SocketAddr>>,
     socket_count: AtomicUsize,
+    next_token: AtomicU64,
+    recv_cursor: AtomicUsize,
     recv_waker: AtomicWaker,
     probe_echoes: RwLock<HashMap<[u8; 16], ProbeEchoEntry>>,
     probe_count: AtomicUsize,
@@ -60,7 +123,11 @@ impl PunchedUdpState {
     pub(crate) fn new(metrics: Arc<SocketMetrics>) -> Self {
         Self {
             sockets: RwLock::new(HashMap::new()),
+            snapshot: RwLock::new(Arc::from([])),
+            cleared_remotes: RwLock::new(HashSet::new()),
             socket_count: AtomicUsize::new(0),
+            next_token: AtomicU64::new(0),
+            recv_cursor: AtomicUsize::new(0),
             recv_waker: AtomicWaker::new(),
             probe_echoes: RwLock::new(HashMap::new()),
             probe_count: AtomicUsize::new(0),
@@ -69,8 +136,13 @@ impl PunchedUdpState {
     }
 
     #[inline]
-    fn canonical(addr: SocketAddr) -> SocketAddr {
+    pub(crate) fn canonical(addr: SocketAddr) -> SocketAddr {
         SocketAddr::new(addr.ip().to_canonical(), addr.port())
+    }
+
+    #[inline]
+    pub(crate) fn has_sockets(&self) -> bool {
+        self.socket_count.load(Ordering::Acquire) > 0
     }
 
     #[inline]
@@ -78,14 +150,34 @@ impl PunchedUdpState {
         self.probe_count.load(Ordering::Acquire) > 0
     }
 
+    fn rebuild_snapshot(&self, map: &HashMap<SocketAddr, Arc<PunchedSocketEntry>>) {
+        let entries: Vec<Arc<PunchedSocketEntry>> = map.values().cloned().collect();
+        *self
+            .snapshot
+            .write()
+            .expect("punched snapshot lock poisoned") = Arc::from(entries);
+    }
+
     pub(crate) fn attach_socket(
         &self,
         remote: SocketAddr,
         socket: std::net::UdpSocket,
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         let remote = Self::canonical(remote);
         socket.set_nonblocking(true)?;
-        let async_sock = Arc::new(tokio::net::UdpSocket::from_std(socket)?);
+        let async_sock = tokio::net::UdpSocket::from_std(socket)?;
+        let udp_state = noq_udp::UdpSocketState::new((&async_sock).into())?;
+        let _ = udp_state.set_send_buffer_size((&async_sock).into(), PUNCHED_SOCKET_BUF_BYTES);
+        let _ = udp_state.set_recv_buffer_size((&async_sock).into(), PUNCHED_SOCKET_BUF_BYTES);
+
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;
+        let entry = Arc::new(PunchedSocketEntry {
+            socket: async_sock,
+            udp_state,
+            remote,
+            token,
+            inserted_at: Instant::now(),
+        });
 
         {
             let mut map = self.sockets.write().expect("punched sockets lock poisoned");
@@ -96,47 +188,84 @@ impl PunchedUdpState {
                     .min_by_key(|(_, entry)| entry.inserted_at)
                     .map(|(key, _)| *key)
             {
+                warn!(evicted = %oldest_key, "punched UDP socket table full; evicting oldest entry");
                 map.remove(&oldest_key);
             }
-            map.insert(
-                remote,
-                PunchedSocketEntry {
-                    socket: async_sock,
-                    inserted_at: Instant::now(),
-                },
-            );
+            map.insert(remote, entry);
+            self.rebuild_snapshot(&map);
             self.socket_count.store(map.len(), Ordering::SeqCst);
+        }
+        {
+            let mut cleared = self
+                .cleared_remotes
+                .write()
+                .expect("cleared remotes lock poisoned");
+            cleared.remove(&remote);
         }
 
         self.recv_waker.wake();
-        debug!(%remote, "attached punched UDP socket");
-        Ok(())
+        debug!(%remote, token, "attached punched UDP socket");
+        Ok(token)
     }
 
-    pub(crate) fn detach_socket(&self, remote: SocketAddr) {
+    pub(crate) fn detach_socket(&self, remote: SocketAddr, token: u64) -> bool {
         let remote = Self::canonical(remote);
         let mut map = self.sockets.write().expect("punched sockets lock poisoned");
-        if map.remove(&remote).is_some() {
+        let should_remove = map.get(&remote).is_some_and(|entry| entry.token == token);
+        if should_remove {
+            map.remove(&remote);
+            self.rebuild_snapshot(&map);
             self.socket_count.store(map.len(), Ordering::SeqCst);
-            debug!(%remote, "detached punched UDP socket");
+            debug!(%remote, token, "detached punched UDP socket");
+            true
+        } else {
+            false
         }
     }
 
     pub(crate) fn clear_sockets(&self) {
-        let mut map = self.sockets.write().expect("punched sockets lock poisoned");
-        if !map.is_empty() {
+        let cleared_keys: Vec<SocketAddr> = {
+            let mut map = self.sockets.write().expect("punched sockets lock poisoned");
+            if map.is_empty() {
+                return;
+            }
+            let keys: Vec<SocketAddr> = map.keys().copied().collect();
             map.clear();
+            self.rebuild_snapshot(&map);
             self.socket_count.store(0, Ordering::SeqCst);
-            debug!("cleared all punched UDP sockets");
+            keys
+        };
+        {
+            let mut cleared = self
+                .cleared_remotes
+                .write()
+                .expect("cleared remotes lock poisoned");
+            cleared.extend(cleared_keys.iter().copied());
         }
+        debug!(
+            count = cleared_keys.len(),
+            "cleared all punched UDP sockets"
+        );
+    }
+
+    /// Takes the set of remote addresses whose punched sockets were cleared by a
+    /// recent `rebind()` so `NetworkChangeHint` can immediately mark those QUIC
+    /// paths unrecoverable instead of blackholing until idle timeout.
+    pub(crate) fn take_cleared_remotes(&self) -> HashSet<SocketAddr> {
+        let mut cleared = self
+            .cleared_remotes
+            .write()
+            .expect("cleared remotes lock poisoned");
+        std::mem::take(&mut *cleared)
     }
 
     pub(crate) fn register_probe_echo(
         &self,
         nonce: [u8; 16],
         ttl: Duration,
-    ) -> oneshot::Receiver<SocketAddr> {
-        let (tx, rx) = oneshot::channel();
+        expected_src_ip: Option<Ipv4Addr>,
+    ) -> UdpProbeEchoHits {
+        let hits = UdpProbeEchoHits::default();
         let now = Instant::now();
         let expires_at = now + ttl;
 
@@ -158,11 +287,13 @@ impl PunchedUdpState {
             nonce,
             ProbeEchoEntry {
                 expires_at,
-                first_hit: Some(tx),
+                expected_src_ip,
+                remaining_echoes: MAX_ECHOES_PER_NONCE,
+                hits: hits.clone(),
             },
         );
         self.probe_count.store(map.len(), Ordering::Release);
-        rx
+        hits
     }
 
     pub(crate) fn unregister_probe_echo(&self, nonce: &[u8; 16]) {
@@ -183,6 +314,7 @@ impl PunchedUdpState {
             return None;
         }
         let nonce: [u8; 16] = data[4..20].try_into().ok()?;
+        let tag = u16::from_be_bytes([data[20], data[21]]);
         let now = Instant::now();
 
         let mut map = self
@@ -190,14 +322,18 @@ impl PunchedUdpState {
             .write()
             .expect("probe echoes lock poisoned");
         let entry = map.get_mut(&nonce)?;
-        if entry.expires_at <= now {
+        if entry.expires_at <= now || entry.remaining_echoes == 0 {
             map.remove(&nonce);
             self.probe_count.store(map.len(), Ordering::Release);
             return None;
         }
-        if let Some(tx) = entry.first_hit.take() {
-            let _ = tx.send(src);
+        if let Some(expected_ip) = entry.expected_src_ip
+            && src.ip().to_canonical() != IpAddr::V4(expected_ip)
+        {
+            return None;
         }
+        entry.remaining_echoes -= 1;
+        entry.hits.record(tag, src);
 
         let mut ack = [0u8; UDP_PROBE_LEN];
         ack[..4].copy_from_slice(&UDP_PROBE_MAGIC_ACK);
@@ -205,13 +341,12 @@ impl PunchedUdpState {
         Some(ack)
     }
 
-    fn socket_for(&self, dst: SocketAddr) -> Option<Arc<tokio::net::UdpSocket>> {
+    fn entry_for(&self, canonical_dst: SocketAddr) -> Option<Arc<PunchedSocketEntry>> {
         if self.socket_count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let dst = Self::canonical(dst);
         let map = self.sockets.read().expect("punched sockets lock poisoned");
-        map.get(&dst).map(|entry| entry.socket.clone())
+        map.get(&canonical_dst).cloned()
     }
 
     fn poll_send_punched(
@@ -220,43 +355,55 @@ impl PunchedUdpState {
         dst: SocketAddr,
         transmit: &Transmit<'_>,
     ) -> Option<Poll<io::Result<()>>> {
-        let sock = self.socket_for(dst)?;
+        if self.socket_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let canonical_dst = Self::canonical(dst);
-        let seg = transmit
-            .segment_size
-            .unwrap_or(transmit.contents.len())
-            .max(1);
-        let mut chunks = transmit.contents.chunks(seg);
-        let Some(first) = chunks.next() else {
-            return Some(Poll::Ready(Ok(())));
+        let entry = self.entry_for(canonical_dst)?;
+        let noq_tx = noq_udp::Transmit {
+            destination: canonical_dst,
+            ecn: transmit.ecn,
+            contents: transmit.contents,
+            segment_size: transmit.segment_size,
+            src_ip: None,
         };
+        let total_bytes = transmit.contents.len() as u64;
 
-        let mut bytes_sent = match sock.poll_send_to(cx, first, canonical_dst) {
-            Poll::Pending => return Some(Poll::Pending),
-            Poll::Ready(Err(err)) => return Some(Poll::Ready(Err(err))),
-            Poll::Ready(Ok(n)) => n as u64,
-        };
-
-        for chunk in chunks {
-            match sock.try_send_to(chunk, canonical_dst) {
-                Ok(n) => bytes_sent += n as u64,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+        loop {
+            match entry.socket.try_io(Interest::WRITABLE, || {
+                entry.udp_state.try_send((&entry.socket).into(), &noq_tx)
+            }) {
+                Ok(()) => {
+                    match canonical_dst {
+                        SocketAddr::V4(_) => {
+                            self.metrics.send_ipv4.inc_by(total_bytes);
+                        }
+                        SocketAddr::V6(_) => {
+                            self.metrics.send_ipv6.inc_by(total_bytes);
+                        }
+                    }
+                    return Some(Poll::Ready(Ok(())));
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    match entry.socket.poll_send_ready(cx) {
+                        Poll::Pending => return Some(Poll::Pending),
+                        Poll::Ready(Ok(())) => continue,
+                        Poll::Ready(Err(err)) => {
+                            debug!(%canonical_dst, "punched UDP poll_send_ready error: {err:#}");
+                            return Some(Poll::Ready(Ok(())));
+                        }
+                    }
+                }
+                Err(err) if noq_udp::is_msg_size_err(&err) => {
+                    // Expected for DPLPMTUD probes exceeding path MTU; drop cleanly.
+                    return Some(Poll::Ready(Ok(())));
+                }
                 Err(err) => {
-                    debug!(%canonical_dst, "punched UDP segmented send error: {err:#}");
-                    break;
+                    debug!(%canonical_dst, "punched UDP send error: {err:#}");
+                    return Some(Poll::Ready(Ok(())));
                 }
             }
         }
-
-        match canonical_dst {
-            SocketAddr::V4(_) => {
-                self.metrics.send_ipv4.inc_by(bytes_sent);
-            }
-            SocketAddr::V6(_) => {
-                self.metrics.send_ipv6.inc_by(bytes_sent);
-            }
-        }
-        Some(Poll::Ready(Ok(())))
     }
 
     fn poll_recv_punched(
@@ -267,88 +414,100 @@ impl PunchedUdpState {
         recv_infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
         assert_eq!(bufs.len(), metas.len(), "non matching bufs & metas");
-        assert_eq!(
-            bufs.len(),
-            recv_infos.len(),
-            "non matching bufs & recv_infos"
+        assert!(
+            recv_infos.len() >= bufs.len(),
+            "recv_infos smaller than bufs"
         );
         if bufs.is_empty() {
             return Poll::Pending;
         }
 
-        // Register waker BEFORE inspecting `socket_count` so a concurrent
-        // `attach_socket` cannot miss waking this task.
-        self.recv_waker.register(cx.waker());
-        if self.socket_count.load(Ordering::SeqCst) == 0 {
-            return Poll::Pending;
+        if self.socket_count.load(Ordering::Acquire) == 0 {
+            self.recv_waker.register(cx.waker());
+            if self.socket_count.load(Ordering::SeqCst) == 0 {
+                return Poll::Pending;
+            }
         }
 
-        let snapshot: Vec<Arc<tokio::net::UdpSocket>> = {
-            let map = self.sockets.read().expect("punched sockets lock poisoned");
-            map.values().map(|entry| entry.socket.clone()).collect()
-        };
+        let snapshot = self
+            .snapshot
+            .read()
+            .expect("punched snapshot lock poisoned")
+            .clone();
+        if snapshot.is_empty() {
+            self.recv_waker.register(cx.waker());
+            if self.socket_count.load(Ordering::SeqCst) == 0 {
+                return Poll::Pending;
+            }
+            return Poll::Ready(Ok(0));
+        }
 
-        for sock in snapshot {
-            let first_recv = loop {
-                let mut read_buf = tokio::io::ReadBuf::new(&mut bufs[0]);
-                match sock.poll_recv_from(cx, &mut read_buf) {
-                    Poll::Pending => break None,
-                    Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset => {
-                        trace!("ignoring ICMP ConnectionReset on punched UDP socket");
+        let start = self.recv_cursor.fetch_add(1, Ordering::Relaxed) % snapshot.len();
+        for offset in 0..snapshot.len() {
+            let entry = &snapshot[(start + offset) % snapshot.len()];
+            for _ in 0..MAX_RECV_RETRIES_PER_POLL {
+                match entry.socket.poll_recv_ready(cx) {
+                    Poll::Pending => break,
+                    Poll::Ready(Err(err)) if is_transient_udp_recv_error(&err) => continue,
+                    Poll::Ready(Err(err)) => {
+                        debug!(remote = %entry.remote, "punched UDP poll_recv_ready error: {err:#}");
+                        break;
+                    }
+                    Poll::Ready(Ok(())) => {}
+                }
+
+                match entry.socket.try_io(Interest::READABLE, || {
+                    entry.udp_state.recv((&entry.socket).into(), bufs, metas)
+                }) {
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(err) if is_transient_udp_recv_error(&err) => {
+                        trace!(remote = %entry.remote, "ignoring transient UDP recv error: {err:#}");
                         continue;
                     }
-                    Poll::Ready(Err(err)) => {
-                        debug!("punched UDP socket recv error: {err:#}");
-                        break None;
-                    }
-                    Poll::Ready(Ok(src)) => break Some((src, read_buf.filled().len())),
-                }
-            };
-
-            let Some((first_src, first_len)) = first_recv else {
-                continue;
-            };
-
-            Self::fill_recv_slot(&mut metas[0], &mut recv_infos[0], first_src, first_len);
-            let mut count = 1;
-
-            while count < bufs.len() {
-                match sock.try_recv_from(&mut bufs[count]) {
-                    Ok((len, src)) => {
-                        Self::fill_recv_slot(&mut metas[count], &mut recv_infos[count], src, len);
-                        count += 1;
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) => {
-                        debug!("punched UDP socket batch recv error: {err:#}");
-                        break;
+                        debug!(remote = %entry.remote, "punched UDP recv error: {err:#}");
+                        continue;
+                    }
+                    Ok(n) => {
+                        let mut out = 0usize;
+                        for j in 0..n {
+                            let canonical = Self::canonical(metas[j].addr);
+                            if canonical != entry.remote {
+                                trace!(
+                                    expected = %entry.remote,
+                                    got = %canonical,
+                                    "dropping unexpected source on punched UDP socket"
+                                );
+                                continue;
+                            }
+                            let len = metas[j].len;
+                            if out != j {
+                                let (head, tail) = bufs.split_at_mut(j);
+                                head[out][..len].copy_from_slice(&tail[0][..len]);
+                                metas[out] = metas[j];
+                            }
+                            if metas[out].addr.is_ipv4() {
+                                let v6_ip = match metas[out].addr.ip() {
+                                    IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+                                    IpAddr::V6(v6) => v6,
+                                };
+                                metas[out].addr =
+                                    SocketAddr::new(v6_ip.into(), metas[out].addr.port());
+                            }
+                            recv_infos[out] = RecvInfo::from_addr(canonical.into());
+                            out += 1;
+                        }
+                        if out > 0 {
+                            return Poll::Ready(Ok(out));
+                        }
                     }
                 }
             }
-            return Poll::Ready(Ok(count));
         }
 
+        // Re-register waker before sleeping so any concurrent `attach_socket` wakes us.
+        self.recv_waker.register(cx.waker());
         Poll::Pending
-    }
-
-    fn fill_recv_slot(
-        meta: &mut noq_udp::RecvMeta,
-        recv_info: &mut RecvInfo,
-        src: SocketAddr,
-        len: usize,
-    ) {
-        let canonical = Self::canonical(src);
-        let noq_addr = match canonical.ip() {
-            IpAddr::V4(ipv4) => SocketAddr::new(ipv4.to_ipv6_mapped().into(), canonical.port()),
-            IpAddr::V6(ipv6) => SocketAddr::new(ipv6.into(), canonical.port()),
-        };
-        let mut recv_meta = noq_udp::RecvMeta::default();
-        recv_meta.addr = noq_addr;
-        recv_meta.len = len;
-        recv_meta.stride = len;
-        *meta = recv_meta;
-        *recv_info = RecvInfo::from_addr(canonical.into());
     }
 }
 
@@ -567,22 +726,26 @@ impl IpTransport {
                     *recv_info = RecvInfo::from_addr(canonical.into());
 
                     if self.punched.has_probe_echoes() && meta.len >= UDP_PROBE_LEN {
-                        let first_len = if meta.stride > 0 && meta.stride < meta.len {
+                        let step = if meta.stride > 0 && meta.stride < meta.len {
                             meta.stride
                         } else {
                             meta.len
                         };
-                        if let Some(ack) = self
-                            .punched
-                            .try_handle_probe_packet(canonical, &bufs[i][..first_len])
-                        {
-                            let _ = self.socket.try_send_noq(&noq_udp::Transmit {
-                                destination: canonical,
-                                ecn: None,
-                                contents: &ack,
-                                segment_size: None,
-                                src_ip: None,
-                            });
+                        let mut offset = 0usize;
+                        while offset < meta.len {
+                            let seg_end = (offset + step).min(meta.len);
+                            let seg = &bufs[i][offset..seg_end];
+                            if let Some(ack) = self.punched.try_handle_probe_packet(canonical, seg)
+                            {
+                                let _ = self.socket.try_send_noq(&noq_udp::Transmit {
+                                    destination: canonical,
+                                    ecn: None,
+                                    contents: &ack,
+                                    segment_size: None,
+                                    src_ip: meta.dst_ip,
+                                });
+                            }
+                            offset = seg_end;
                         }
                     }
                 }
@@ -612,7 +775,6 @@ impl IpTransport {
         IpNetworkChangeSender {
             socket: self.socket.clone(),
             local_addr: self.local_addr.clone(),
-            punched: self.punched.clone(),
         }
     }
 
@@ -630,12 +792,10 @@ impl IpTransport {
 pub(super) struct IpNetworkChangeSender {
     socket: Arc<UdpSocket>,
     local_addr: Watchable<SocketAddr>,
-    punched: Arc<PunchedUdpState>,
 }
 
 impl IpNetworkChangeSender {
     pub(super) fn rebind(&self) -> io::Result<()> {
-        self.punched.clear_sockets();
         let old_addr = self.local_addr.get();
         self.socket.rebind()?;
         let addr = self.socket.local_addr()?;
@@ -799,10 +959,15 @@ impl IpTransports {
     }
 
     pub(super) fn default_v4_socket(&self) -> Option<Arc<UdpSocket>> {
+        // `self.v4` is sorted by descending prefix length, so `0.0.0.0/0` is at the end.
         self.default_v4_index
             .and_then(|i| self.v4.get(i))
-            .or_else(|| self.v4.first())
+            .or_else(|| self.v4.last())
             .map(|t| t.socket.clone())
+    }
+
+    pub(super) fn has_punched_sockets(&self) -> bool {
+        self.punched.has_sockets()
     }
 
     pub(super) fn poll_recv_punched(
@@ -960,6 +1125,7 @@ mod tests {
         let state = PunchedUdpState::new(metrics.socket.clone());
         let nonce = [0x42u8; 16];
         let src: SocketAddr = "203.0.113.10:45000".parse().unwrap();
+        let other_src: SocketAddr = "203.0.113.99:45000".parse().unwrap();
 
         let mut req = [0u8; UDP_PROBE_LEN];
         req[..4].copy_from_slice(&UDP_PROBE_MAGIC_REQ);
@@ -969,42 +1135,65 @@ mod tests {
         // Unregistered nonce is ignored.
         assert!(state.try_handle_probe_packet(src, &req).is_none());
 
-        let rx = state.register_probe_echo(nonce, Duration::from_secs(5));
+        let hits = state.register_probe_echo(
+            nonce,
+            Duration::from_secs(5),
+            Some(Ipv4Addr::new(203, 0, 113, 10)),
+        );
         // Wrong magic (e.g. QUIC fixed bit set) is ignored.
         let mut quic_like = req;
         quic_like[0] = 0x40;
         assert!(state.try_handle_probe_packet(src, &quic_like).is_none());
 
-        // Matching probe produces ACK with identical nonce + tag and notifies first_hit.
+        // Mismatched source IP is ignored when expected_src_ip is set.
+        assert!(state.try_handle_probe_packet(other_src, &req).is_none());
+        assert_eq!(hits.lookup(0x1234), None);
+
+        // Matching probe produces ACK with identical nonce + tag and records tag -> src.
         let ack = state
             .try_handle_probe_packet(src, &req)
             .expect("expected probe ack");
         assert_eq!(&ack[..4], &UDP_PROBE_MAGIC_ACK);
         assert_eq!(&ack[4..22], &req[4..22]);
-        assert_eq!(rx.await.unwrap(), src);
+        assert_eq!(hits.lookup(0x1234), Some(src));
+        assert_eq!(hits.first(), Some(src));
 
-        // Second matching probe still gets echoed while TTL is active.
-        assert!(state.try_handle_probe_packet(src, &req).is_some());
+        // Second tag from same IP records separately for exact ClientSprays correlation.
+        let src2: SocketAddr = "203.0.113.10:45128".parse().unwrap();
+        let mut req2 = req;
+        req2[20..22].copy_from_slice(&0x0080u16.to_be_bytes());
+        assert!(state.try_handle_probe_packet(src2, &req2).is_some());
+        assert_eq!(hits.lookup(0x0080), Some(src2));
+        assert_eq!(hits.lookup(0x1234), Some(src));
+
+        // Per-nonce echo cap (MAX_ECHOES_PER_NONCE) prevents amplification.
+        for _ in 0..(MAX_ECHOES_PER_NONCE - 2) {
+            assert!(state.try_handle_probe_packet(src, &req).is_some());
+        }
+        assert!(state.try_handle_probe_packet(src, &req).is_none());
 
         // Explicit unregister disables echo immediately.
+        let _ = state.register_probe_echo(nonce, Duration::from_secs(5), None);
         state.unregister_probe_echo(&nonce);
         assert!(state.try_handle_probe_packet(src, &req).is_none());
     }
 
     #[tokio::test]
-    async fn test_punched_socket_gso_split_and_recv_wakeup() -> n0_error::Result {
+    async fn test_punched_socket_gso_split_filter_cas_detach_and_recv_wakeup() -> n0_error::Result {
         let metrics = EndpointMetrics::default();
         let state = Arc::new(PunchedUdpState::new(metrics.socket.clone()));
 
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let peer_addr = peer.local_addr()?;
+        let stray = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
 
-        // Start a recv task BEFORE attaching the socket to verify AtomicWaker wakeup.
+        // Start a recv task BEFORE attaching the socket to verify AtomicWaker wakeup,
+        // and pass a larger `recv_infos` slice (32 > 1) to ensure no slice-length panic.
         let state_recv = state.clone();
         let recv_task = tokio::spawn(async move {
             let mut raw_buf = vec![0u8; 64];
             let mut metas = [noq_udp::RecvMeta::default()];
-            let mut recv_infos = [RecvInfo::default()];
+            let mut recv_infos = std::array::from_fn::<RecvInfo, 32, _>(|_| RecvInfo::default());
             let n = std::future::poll_fn(|cx| {
                 let mut slices = [io::IoSliceMut::new(&mut raw_buf)];
                 state_recv.poll_recv_punched(cx, &mut slices, &mut metas, &mut recv_infos)
@@ -1023,7 +1212,7 @@ mod tests {
 
         let local_std = std::net::UdpSocket::bind("127.0.0.1:0")?;
         let local_addr = local_std.local_addr()?;
-        state.attach_socket(peer_addr, local_std)?;
+        let token1 = state.attach_socket(peer_addr, local_std)?;
 
         // Send a 12-byte coalesced GSO transmit (segment_size = 4 -> 3 datagrams).
         let payload = b"AAAABBBBCCCC";
@@ -1051,7 +1240,8 @@ mod tests {
             vec![b"AAAA".to_vec(), b"BBBB".to_vec(), b"CCCC".to_vec()]
         );
 
-        // Reply from peer -> recv_task should wake up and deliver canonical Addr::Ip(peer_addr).
+        // Stray packet from wrong source is dropped; legitimate peer reply wakes recv_task.
+        stray.send_to(b"spoofed", local_addr).await?;
         peer.send_to(b"hello-punched", local_addr).await?;
         let (data, remote) = tokio::time::timeout(Duration::from_secs(2), recv_task)
             .await
@@ -1060,9 +1250,23 @@ mod tests {
         assert_eq!(data, b"hello-punched");
         assert_eq!(remote, super::super::Addr::Ip(peer_addr));
 
-        // Detaching stops routing through punched_sockets.
-        state.detach_socket(peer_addr);
-        assert!(state.socket_for(peer_addr).is_none());
+        // Replacing the socket returns a new token; detaching with the stale token is a no-op.
+        let local_std2 = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let token2 = state.attach_socket(peer_addr, local_std2)?;
+        assert_ne!(token1, token2);
+        assert!(!state.detach_socket(peer_addr, token1));
+        assert!(state.entry_for(peer_addr).is_some());
+
+        // Detaching with the active token succeeds.
+        assert!(state.detach_socket(peer_addr, token2));
+        assert!(state.entry_for(peer_addr).is_none());
+
+        // clear_sockets records cleared remotes for NetworkChangeHint recovery.
+        let local_std3 = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let _ = state.attach_socket(peer_addr, local_std3)?;
+        state.clear_sockets();
+        assert!(state.take_cleared_remotes().contains(&peer_addr));
+        assert!(state.take_cleared_remotes().is_empty());
         Ok(())
     }
 }

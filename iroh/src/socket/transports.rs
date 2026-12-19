@@ -35,6 +35,8 @@ use custom::{CustomEndpoint, CustomSender, CustomTransport};
 pub(crate) use self::ip::{Config as IpConfig, PunchedUdpState};
 #[cfg(not(wasm_browser))]
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
+#[cfg(not(wasm_browser))]
+pub use self::ip::{UDP_PROBE_LEN, UDP_PROBE_MAGIC_ACK, UDP_PROBE_MAGIC_REQ, UdpProbeEchoHits};
 pub(crate) use self::relay::{
     HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState, RelayTransport,
 };
@@ -287,10 +289,11 @@ impl Transports {
         let mut total_errors = 0;
         let mut return_ready = false;
 
+        let recv_len = bufs.len();
         macro_rules! poll_transport {
             ($transport:expr) => {
                 total_polled += 1;
-                match $transport.poll_recv(cx, bufs, metas, &mut self.recv_infos) {
+                match $transport.poll_recv(cx, bufs, metas, &mut self.recv_infos[..recv_len]) {
                     Poll::Pending => {}
                     Poll::Ready(Ok(0)) => {
                         return_ready = true;
@@ -312,6 +315,31 @@ impl Transports {
             };
         }
 
+        #[cfg(not(wasm_browser))]
+        macro_rules! poll_punched {
+            () => {
+                if self.ip.has_punched_sockets() {
+                    total_polled += 1;
+                }
+                match self
+                    .ip
+                    .poll_recv_punched(cx, bufs, metas, &mut self.recv_infos[..recv_len])
+                {
+                    Poll::Pending => {}
+                    Poll::Ready(Ok(0)) => {
+                        return_ready = true;
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.consecutive_total_recv_failures = 0;
+                        return Poll::Ready(Ok(n));
+                    }
+                    Poll::Ready(Err(err)) => {
+                        debug!("punched UDP transport recv error: {err:#}");
+                    }
+                }
+            };
+        }
+
         // To improve fairness, every other call reverses the ordering of polling.
         self.poll_recv_counter = self.poll_recv_counter.wrapping_add(1);
         let counter = self.poll_recv_counter;
@@ -321,14 +349,7 @@ impl Transports {
                 for transport in self.ip.iter_mut() {
                     poll_transport!(transport);
                 }
-                if let Poll::Ready(Ok(n)) =
-                    self.ip
-                        .poll_recv_punched(cx, bufs, metas, &mut self.recv_infos)
-                    && n > 0
-                {
-                    self.consecutive_total_recv_failures = 0;
-                    return Poll::Ready(Ok(n));
-                }
+                poll_punched!();
             }
             for transport in self.relay.iter_mut() {
                 poll_transport!(transport);
@@ -345,14 +366,7 @@ impl Transports {
             }
             #[cfg(not(wasm_browser))]
             {
-                if let Poll::Ready(Ok(n)) =
-                    self.ip
-                        .poll_recv_punched(cx, bufs, metas, &mut self.recv_infos)
-                    && n > 0
-                {
-                    self.consecutive_total_recv_failures = 0;
-                    return Poll::Ready(Ok(n));
-                }
+                poll_punched!();
                 for transport in self.ip.iter_mut() {
                     poll_transport!(transport);
                 }
@@ -506,6 +520,8 @@ impl Transports {
                 .iter()
                 .map(|t| t.create_network_change_sender())
                 .collect(),
+            #[cfg(not(wasm_browser))]
+            punched: self.ip.punched_udp(),
             relay: self
                 .relay
                 .iter()
@@ -519,6 +535,8 @@ impl Transports {
 pub(crate) struct NetworkChangeSender {
     #[cfg(not(wasm_browser))]
     ip: Vec<IpNetworkChangeSender>,
+    #[cfg(not(wasm_browser))]
+    punched: Arc<PunchedUdpState>,
     relay: Vec<RelayNetworkChangeSender>,
 }
 
@@ -548,10 +566,13 @@ impl NetworkChangeSender {
         let mut res = Ok(());
 
         #[cfg(not(wasm_browser))]
-        for transport in &self.ip {
-            if let Err(err) = transport.rebind() {
-                warn!("failed to rebind {:?}", err);
-                res = Err(err);
+        {
+            self.punched.clear_sockets();
+            for transport in &self.ip {
+                if let Err(err) = transport.rebind() {
+                    warn!("failed to rebind {:?}", err);
+                    res = Err(err);
+                }
             }
         }
 
